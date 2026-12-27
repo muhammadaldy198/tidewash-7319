@@ -25,6 +25,7 @@ PYRAMID_DD = -0.04
 INSURANCE_BARS = (18, 32, 46, 60)
 STARTER_BAR = 10
 SLIPPAGE_BPS = 2000
+MAX_ORDERS = 16
 
 
 class Bot:
@@ -182,7 +183,7 @@ class Bot:
                         spendable -= amount
                         self.entry_bar[symbol] = k
                         self.entry_px[symbol] = self.price(symbol)
-        return orders[:16]
+        return orders[:MAX_ORDERS]
 
 
 def main():
