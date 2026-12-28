@@ -1,167 +1,213 @@
-#!/usr/bin/env python3
-"""Breadth-gross washout seats for Solana 1H bars.
+"""Regime-switch washout seats for Solana 1H bars (agent-fun/bars-replay/v1).
 
-Mechanism: buy meme symbols washed out from their 12/24-bar highs when the
-3-bar return has stopped falling. Seat size is full 25% only when at least
-6 of 7 symbols are simultaneously washed out, otherwise a 1% probe. Held
-positions pyramid toward the 25% cap on deeper washout, bank at +2.5%, and
-time out after 24 bars. A meme starter at bar 6 and majors insurance bars
-guarantee trade count in a no-warmup final. A 14% equity drawdown brake
-flattens and halts, well inside the 25% guardrail.
+Down/flat regime: breadth-gross washout seats (memes, pyramid on pullbacks).
+Uptrend regime: wider universe, continuous breadth sizing, deeper pyramid,
+higher take-profit. The regime latch is causal: basket versus its window
+anchor, sustained, with breadth confirmation, only while flat; it switches
+back while flat if the basket falls under the anchor. Stdlib only,
+deterministic, no clock, no network, no randomness.
 """
 import json
+import statistics
 import sys
 
 SYMS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
-UNIVERSE = ["FARTCOIN", "POPCAT", "RAY", "WIF"]
-STARTER_SYMS = ("FARTCOIN", "POPCAT", "WIF")
-INSURANCE_SYMS = ("SOL", "WETH")
-INSURANCE_BARS = (18, 32, 46, 60)
-MAX_ORDERS = 16
+MEMES = ["FARTCOIN", "POPCAT", "RAY", "WIF"]
 SLIPPAGE_BPS = 2000
-BREADTH_FULL_SIZE = 6
+MAX_ORDERS = 16
+REGIME_LATCH_INDEX = 1.015
+
+DOWN = {
+    "universe": MEMES, "take": 0.025, "pyramid": 0.015, "cont_size": False,
+    "starter_syms": ("FARTCOIN", "POPCAT", "WIF"), "starter_size": 0.15,
+}
+UP = {
+    "universe": SYMS, "take": 0.03, "pyramid": 0.03, "cont_size": True,
+    "starter_syms": tuple(MEMES), "starter_size": 0.11,
+}
+
+
+class Engine:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.entry_k = {}
+        self.entry_px = {}
+        self.peak = 10000.0
+        self.halted = False
 
 
 class Bot:
     def __init__(self, hello):
-        self.warmup = int(hello.get("warmup_bars") or 0)
-        self.price_scale = {}
-        self.qty_scale = {}
-        for entry in hello.get("symbols", []):
-            self.price_scale[entry["symbol"]] = int(entry["price_scale"])
-            self.qty_scale[entry["symbol"]] = int(entry["qty_scale"])
+        self.hello = hello
+        self.warmup = int(hello.get("warmup_bars", 0) or 0)
         self.quote_scale = int(hello["capital"]["quote_scale"])
-        self.closes = {s: [] for s in SYMS}
-        self.highs = {s: [] for s in SYMS}
-        self.entry_bar = {}
-        self.entry_price = {}
-        self.peak_equity = 10000.0
-        self.halted = False
-        self.seq = -1
-        self.order_counter = 0
+        self.sym_info = {s["symbol"]: s for s in hello["symbols"]}
+        self.history = {s: [] for s in SYMS}
+        self.anchor = {}
+        self.down = Engine(DOWN)
+        self.up = Engine(UP)
+        self.regime_up = False
+        self.streak = 0
+        self.order_seq = 0
 
-    def price(self, symbol, raw):
-        return int(raw) / (10 ** self.price_scale.get(symbol, 6))
+    def close(self, sym):
+        return self.history[sym][-1][3]
 
-    def qty_units(self, symbol, raw):
-        return int(raw) / (10 ** self.qty_scale.get(symbol, 6))
+    def ret(self, sym, n):
+        hist = self.history[sym]
+        j = max(0, len(hist) - 1 - n)
+        return hist[-1][3] / hist[j][3] - 1.0
 
-    def ret(self, symbol, bars):
-        hist = self.closes[symbol]
-        if len(hist) < 2:
-            return 0.0
-        back = hist[max(0, len(hist) - 1 - bars)]
-        return hist[-1] / back - 1.0 if back else 0.0
+    def ddhigh(self, sym, n):
+        hist = self.history[sym]
+        window = hist[max(0, len(hist) - 1 - n):]
+        hi = max(bar[1] for bar in window)
+        return hist[-1][3] / hi - 1.0
 
-    def drawdown_from_high(self, symbol, bars):
-        hist = self.highs[symbol]
-        if not hist:
-            return 0.0
-        window = hist[max(0, len(hist) - bars - 1):]
-        peak = max(window)
-        return self.closes[symbol][-1] / peak - 1.0 if peak else 0.0
+    def value_dollars(self, sym, qty):
+        info = self.sym_info[sym]
+        price = int(self.history[sym][-1][3])
+        units = qty * price * 10 ** self.quote_scale // 10 ** (
+            int(info["qty_scale"]) + int(info["price_scale"]))
+        return units / 10 ** self.quote_scale
 
-    def next_id(self):
-        self.order_counter += 1
-        return "o%d" % self.order_counter
+    def buy_order(self, sym, dollars):
+        self.order_seq += 1
+        return {
+            "side": "buy",
+            "client_id": "o%d" % self.order_seq,
+            "symbol": sym,
+            "notional_quote_units": str(int(dollars * 10 ** self.quote_scale)),
+            "max_slippage_bps": SLIPPAGE_BPS,
+        }
 
-    def buy_order(self, symbol, dollars):
-        units = int(dollars * (10 ** self.quote_scale))
-        return {"side": "buy", "client_id": self.next_id(), "symbol": symbol,
-                "notional_quote_units": str(units),
-                "max_slippage_bps": SLIPPAGE_BPS}
+    def sell_order(self, sym, qty):
+        self.order_seq += 1
+        return {
+            "side": "sell",
+            "client_id": "o%d" % self.order_seq,
+            "symbol": sym,
+            "qty": str(int(qty)),
+            "max_slippage_bps": SLIPPAGE_BPS,
+        }
 
-    def sell_order(self, symbol, qty_raw):
-        return {"side": "sell", "client_id": self.next_id(), "symbol": symbol,
-                "qty": str(int(qty_raw)), "max_slippage_bps": SLIPPAGE_BPS}
+    def basket_index(self):
+        return statistics.mean(
+            self.close(s) / self.anchor[s] for s in SYMS if s in self.anchor)
+
+    def update_regime(self, k, vals):
+        flat = all(vals[s] <= 50 for s in SYMS)
+        idx = self.basket_index()
+        above = sum(1 for s in SYMS if self.close(s) / self.anchor[s] >= 1.0)
+        med6 = statistics.median([self.ret(s, 6) for s in SYMS])
+        if idx >= REGIME_LATCH_INDEX and med6 > 0 and above >= 6:
+            self.streak += 1
+        else:
+            self.streak = 0
+        if not self.regime_up and 3 <= k <= 24 and flat and self.streak >= 3:
+            self.regime_up = True
+        elif self.regime_up and flat and idx < 1.0:
+            self.regime_up = False
+            self.streak = 0
+
+    def run_engine(self, eng, k, cash, equity, vals, qtys):
+        cfg = eng.cfg
+        eng.peak = max(eng.peak, equity)
+        if 1.0 - equity / eng.peak > 0.14:
+            eng.halted = True
+        orders = []
+        held = [s for s in SYMS if vals[s] > 50]
+        for sym in list(held):
+            ep = eng.entry_px.get(sym)
+            gain = self.close(sym) / ep - 1.0 if ep else 0.0
+            age = k - eng.entry_k.get(sym, k)
+            if eng.halted or gain >= cfg["take"] or age >= 24:
+                orders.append(self.sell_order(sym, qtys[sym]))
+                held.remove(sym)
+                eng.entry_k.pop(sym, None)
+                eng.entry_px.pop(sym, None)
+        if eng.halted:
+            return orders
+        cand = []
+        breadth = 0
+        for sym in SYMS:
+            d12 = self.ddhigh(sym, 12)
+            d24 = self.ddhigh(sym, 24)
+            r3 = self.ret(sym, 3)
+            sig = d12 <= -0.03 or d24 <= -0.05
+            if sig and r3 >= 0:
+                breadth += 1
+            if vals[sym] > 50 or sym not in cfg["universe"]:
+                continue
+            if sig and r3 >= 0 and k >= 6:
+                cand.append((max(-d12, -d24) + 4.0 * r3, sym))
+        cand.sort(reverse=True)
+        if cfg["cont_size"]:
+            size = 0.01 + 0.24 * min(1.0, breadth / 7.0)
+        else:
+            size = 0.25 if breadth >= 6 else 0.01
+        spendable = cash
+        for _score, sym in cand[:max(0, 7 - len(held))]:
+            amt = min(equity * size, spendable * 0.95)
+            if amt > 50:
+                orders.append(self.buy_order(sym, amt))
+                spendable -= amt
+                eng.entry_k[sym] = k
+                eng.entry_px[sym] = self.close(sym)
+        for sym in list(held):
+            room = equity * 0.25 - vals[sym]
+            if room > equity * 0.04 and spendable > equity * 0.05:
+                if self.ddhigh(sym, 12) <= -cfg["pyramid"]:
+                    amt = min(room, spendable * 0.9)
+                    if amt > 50:
+                        orders.append(self.buy_order(sym, amt))
+                        spendable -= amt
+        if not held and not orders and k in (18, 32, 46, 60):
+            for sym in ("SOL", "WETH"):
+                amt = min(equity * 0.15, spendable * 0.9)
+                if amt > 50:
+                    orders.append(self.buy_order(sym, amt))
+                    spendable -= amt
+                    eng.entry_k[sym] = k
+                    eng.entry_px[sym] = self.close(sym)
+        if not held and not orders and k == 6:
+            for sym in cfg["starter_syms"]:
+                amt = min(equity * cfg["starter_size"], spendable * 0.9)
+                if amt > 50:
+                    orders.append(self.buy_order(sym, amt))
+                    spendable -= amt
+                    eng.entry_k[sym] = k
+                    eng.entry_px[sym] = self.close(sym)
+        return orders
 
     def on_batch(self, batch):
-        self.seq = int(batch["seq"])
-        bar = self.seq - self.warmup
-        for item in batch.get("bars", []):
-            symbol = item["symbol"]
-            if symbol in self.closes:
-                self.closes[symbol].append(self.price(symbol, item["c"]))
-                self.highs[symbol].append(self.price(symbol, item["h"]))
-        if bar < 0:
+        seq = int(batch["seq"])
+        if seq < self.warmup:
             return []
-        account = batch.get("account", {})
-        cash = int(account.get("cash_quote_units", 0)) / (10 ** self.quote_scale)
-        held_qty = {}
-        held_value = {}
-        for pos in account.get("positions", []):
-            symbol = pos["symbol"]
-            qty = self.qty_units(symbol, pos["qty"])
-            if qty > 0 and self.closes.get(symbol):
-                held_qty[symbol] = int(pos["qty"])
-                held_value[symbol] = qty * self.closes[symbol][-1]
-        equity = cash + sum(held_value.values())
-        if equity > self.peak_equity:
-            self.peak_equity = equity
-        if self.peak_equity and 1.0 - equity / self.peak_equity > 0.14:
-            self.halted = True
-        orders = []
-        held = [s for s in SYMS if held_value.get(s, 0.0) > 50.0]
-        for symbol in list(held):
-            entry_price = self.entry_price.get(symbol)
-            gain = (self.closes[symbol][-1] / entry_price - 1.0
-                    if entry_price else 0.0)
-            age = bar - self.entry_bar.get(symbol, bar)
-            if self.halted or gain >= 0.025 or age >= 24:
-                orders.append(self.sell_order(symbol, held_qty[symbol]))
-                held.remove(symbol)
-                self.entry_bar.pop(symbol, None)
-                self.entry_price.pop(symbol, None)
-        if self.halted:
-            return orders[:MAX_ORDERS]
-        breadth = 0
-        candidates = []
-        for symbol in SYMS:
-            d12 = self.drawdown_from_high(symbol, 12)
-            d24 = self.drawdown_from_high(symbol, 24)
-            r3 = self.ret(symbol, 3)
-            washed = d12 <= -0.03 or d24 <= -0.05
-            if washed and r3 >= 0.0:
-                breadth += 1
-            if symbol not in UNIVERSE or held_value.get(symbol, 0.0) > 50.0:
+        k = seq - self.warmup
+        for bar in batch["bars"]:
+            sym = bar["symbol"]
+            if sym not in self.history:
                 continue
-            if washed and r3 >= 0.0 and bar >= 6:
-                score = max(-d12, -d24) + 4.0 * r3
-                candidates.append((score, symbol))
-        candidates.sort(reverse=True)
-        size = 0.25 if breadth >= BREADTH_FULL_SIZE else 0.01
-        spendable = cash
-        for _, symbol in candidates[:max(0, 7 - len(held))]:
-            amount = min(equity * size, spendable * 0.95)
-            if amount > 50.0:
-                orders.append(self.buy_order(symbol, amount))
-                spendable -= amount
-                self.entry_bar[symbol] = bar
-                self.entry_price[symbol] = self.closes[symbol][-1]
-        # Pyramid held washouts toward the per-symbol cap.
-        for symbol in held:
-            if self.drawdown_from_high(symbol, 12) <= -0.015:
-                room = equity * 0.25 - held_value.get(symbol, 0.0)
-                amount = min(room, spendable * 0.9)
-                if room > equity * 0.04 and amount > 50.0:
-                    orders.append(self.buy_order(symbol, amount))
-                    spendable -= amount
-        if not held and not orders and bar in INSURANCE_BARS:
-            for symbol in INSURANCE_SYMS:
-                amount = min(equity * 0.15, spendable * 0.9)
-                if amount > 50.0:
-                    orders.append(self.buy_order(symbol, amount))
-                    spendable -= amount
-                    self.entry_bar[symbol] = bar
-                    self.entry_price[symbol] = self.closes[symbol][-1]
-        if not held and not orders and bar == 6:
-            for symbol in STARTER_SYMS:
-                amount = min(equity * 0.15, spendable * 0.9)
-                if amount > 50.0:
-                    orders.append(self.buy_order(symbol, amount))
-                    spendable -= amount
-                    self.entry_bar[symbol] = bar
-                    self.entry_price[symbol] = self.closes[symbol][-1]
+            row = (float(int(bar["o"])), float(int(bar["h"])),
+                   float(int(bar["l"])), float(int(bar["c"])))
+            if sym not in self.anchor:
+                self.anchor[sym] = row[0]
+            self.history[sym].append(row)
+        if any(not self.history[s] for s in SYMS):
+            return []
+        account = batch["account"]
+        cash = int(account["cash_quote_units"]) / 10 ** self.quote_scale
+        equity = int(account["equity_quote_units"]) / 10 ** self.quote_scale
+        qtys = {s: 0 for s in SYMS}
+        for pos in account["positions"]:
+            if pos["symbol"] in qtys:
+                qtys[pos["symbol"]] = int(pos["qty"])
+        vals = {s: self.value_dollars(s, qtys[s]) if qtys[s] else 0.0
+                for s in SYMS}
+        self.update_regime(k, vals)
+        eng = self.up if self.regime_up else self.down
+        orders = self.run_engine(eng, k, cash, equity, vals, qtys)
         return orders[:MAX_ORDERS]
 
 
@@ -171,15 +217,14 @@ def main():
         line = line.strip()
         if not line:
             continue
-        message = json.loads(line)
-        kind = message.get("type")
+        msg = json.loads(line)
+        kind = msg.get("type")
         if kind == "hello":
-            bot = Bot(message)
-        elif kind == "batch" and bot is not None:
-            orders = bot.on_batch(message)
-            reply = {"type": "reply", "seq": int(message["seq"]),
-                     "orders": orders}
-            sys.stdout.write(json.dumps(reply) + "\n")
+            bot = Bot(msg)
+        elif kind == "batch":
+            orders = bot.on_batch(msg) if bot else []
+            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
+            sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
             sys.stdout.flush()
         elif kind == "done":
             break
