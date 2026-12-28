@@ -6,8 +6,9 @@ higher take-profit. The regime latch is causal: basket versus its window
 anchor, sustained, with breadth confirmation, only while flat; it switches
 back while flat if the basket falls under the anchor. Buy gross follows a
 contrarian basket-drawdown curve (deadband 2% under the anchor) trimmed by
-pool-depth liquidity. Stdlib only, deterministic, no clock, no network,
-no randomness.
+pool-depth liquidity. A flat-only alt engine (higher take, longer hold)
+takes over in green-streak, range-expansion, gap, or upper-tail breadth
+regimes. Stdlib only, deterministic, no clock, no network, no randomness.
 """
 import json
 import statistics
@@ -144,9 +145,12 @@ class Bot:
             recent = statistics.mean(self.range_history[-6:])
             base = statistics.mean(self.range_history[-48:])
             range_on = base > 0 and recent >= 1.5 * base
+        tail_on = False
+        if all(len(self.history[s]) > 24 for s in SYMS):
+            tail_on = sum(1 for s in SYMS if self.ret(s, 24) > 0.01) >= 5
         if flat:
             self.alt_on = (self.green_streak >= 4 or range_on
-                           or gap >= 0.003)
+                           or gap >= 0.003 or tail_on)
 
     def update_regime(self, k, vals):
         flat = all(vals[s] <= 50 for s in SYMS)
