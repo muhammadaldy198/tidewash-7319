@@ -24,10 +24,16 @@ BASKET_DD_COEF = 3.0
 DOWN = {
     "universe": MEMES, "take": 0.025, "pyramid": 0.015, "cont_size": False,
     "starter_syms": ("FARTCOIN", "POPCAT", "WIF"), "starter_size": 0.15,
+    "maxhold": 24,
 }
 UP = {
     "universe": SYMS, "take": 0.03, "pyramid": 0.03, "cont_size": True,
-    "starter_syms": tuple(MEMES), "starter_size": 0.11,
+    "starter_syms": tuple(MEMES), "starter_size": 0.11, "maxhold": 24,
+}
+ALT = {
+    "universe": MEMES, "take": 0.04, "pyramid": 0.02, "cont_size": False,
+    "starter_syms": ("FARTCOIN", "POPCAT", "WIF"), "starter_size": 0.15,
+    "maxhold": 36,
 }
 
 
@@ -50,6 +56,11 @@ class Bot:
         self.anchor = {}
         self.down = Engine(DOWN)
         self.up = Engine(UP)
+        self.alt = Engine(ALT)
+        self.alt_on = False
+        self.green_streak = 0
+        self.idx_history = []
+        self.range_history = []
         self.regime_up = False
         self.streak = 0
         self.order_seq = 0
@@ -111,6 +122,32 @@ class Bot:
             liq = 1.0
         return curve * (1.0 + 0.5 * (liq - 1.0))
 
+    def update_alt(self, vals):
+        flat = all(vals[s] <= 50 for s in SYMS)
+        idx = self.basket_index()
+        if self.idx_history and idx > self.idx_history[-1]:
+            self.green_streak += 1
+        else:
+            self.green_streak = 0
+        self.idx_history.append(idx)
+        rng = statistics.mean(
+            (self.history[s][-1][1] - self.history[s][-1][2])
+            / self.history[s][-1][3] for s in SYMS)
+        self.range_history.append(rng)
+        gap = 0.0
+        if all(len(self.history[s]) >= 2 for s in SYMS):
+            gap = statistics.mean(
+                abs(self.history[s][-1][0] / self.history[s][-2][3] - 1.0)
+                for s in SYMS)
+        range_on = False
+        if len(self.range_history) >= 48:
+            recent = statistics.mean(self.range_history[-6:])
+            base = statistics.mean(self.range_history[-48:])
+            range_on = base > 0 and recent >= 1.5 * base
+        if flat:
+            self.alt_on = (self.green_streak >= 4 or range_on
+                           or gap >= 0.003)
+
     def update_regime(self, k, vals):
         flat = all(vals[s] <= 50 for s in SYMS)
         idx = self.basket_index()
@@ -137,7 +174,7 @@ class Bot:
             ep = eng.entry_px.get(sym)
             gain = self.close(sym) / ep - 1.0 if ep else 0.0
             age = k - eng.entry_k.get(sym, k)
-            if eng.halted or gain >= cfg["take"] or age >= 24:
+            if eng.halted or gain >= cfg["take"] or age >= cfg["maxhold"]:
                 orders.append(self.sell_order(sym, qtys[sym]))
                 held.remove(sym)
                 eng.entry_k.pop(sym, None)
@@ -226,7 +263,11 @@ class Bot:
         vals = {s: self.value_dollars(s, qtys[s]) if qtys[s] else 0.0
                 for s in SYMS}
         self.update_regime(k, vals)
-        eng = self.up if self.regime_up else self.down
+        self.update_alt(vals)
+        if self.alt_on:
+            eng = self.alt
+        else:
+            eng = self.up if self.regime_up else self.down
         orders = self.run_engine(eng, k, cash, equity, vals, qtys)
         factor = self.gross_factor()
         if factor != 1.0:
