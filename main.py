@@ -4,8 +4,10 @@ Down/flat regime: breadth-gross washout seats (memes, pyramid on pullbacks).
 Uptrend regime: wider universe, continuous breadth sizing, deeper pyramid,
 higher take-profit. The regime latch is causal: basket versus its window
 anchor, sustained, with breadth confirmation, only while flat; it switches
-back while flat if the basket falls under the anchor. Stdlib only,
-deterministic, no clock, no network, no randomness.
+back while flat if the basket falls under the anchor. Buy gross follows a
+contrarian basket-drawdown curve (deadband 2% under the anchor) trimmed by
+pool-depth liquidity. Stdlib only, deterministic, no clock, no network,
+no randomness.
 """
 import json
 import statistics
@@ -16,6 +18,8 @@ MEMES = ["FARTCOIN", "POPCAT", "RAY", "WIF"]
 SLIPPAGE_BPS = 2000
 MAX_ORDERS = 16
 REGIME_LATCH_INDEX = 1.015
+BASKET_DD_DEADBAND = 0.02
+BASKET_DD_COEF = 3.0
 
 DOWN = {
     "universe": MEMES, "take": 0.025, "pyramid": 0.015, "cont_size": False,
@@ -49,6 +53,8 @@ class Bot:
         self.regime_up = False
         self.streak = 0
         self.order_seq = 0
+        self.depth_now = 0.0
+        self.depth_base = 0.0
 
     def close(self, sym):
         return self.history[sym][-1][3]
@@ -94,6 +100,16 @@ class Bot:
     def basket_index(self):
         return statistics.mean(
             self.close(s) / self.anchor[s] for s in SYMS if s in self.anchor)
+
+    def gross_factor(self):
+        idx = self.basket_index()
+        curve = 1.0 + BASKET_DD_COEF * max(0.0, 1.0 - BASKET_DD_DEADBAND - idx)
+        curve = max(0.7, min(1.5, curve))
+        if self.depth_base > 0:
+            liq = max(0.5, min(1.25, self.depth_now / self.depth_base))
+        else:
+            liq = 1.0
+        return curve * (1.0 + 0.5 * (liq - 1.0))
 
     def update_regime(self, k, vals):
         flat = all(vals[s] <= 50 for s in SYMS)
@@ -185,7 +201,9 @@ class Bot:
         if seq < self.warmup:
             return []
         k = seq - self.warmup
+        self.depth_now = 0.0
         for bar in batch["bars"]:
+            self.depth_now += sum(float(int(d)) for d in bar["c_depth"])
             sym = bar["symbol"]
             if sym not in self.history:
                 continue
@@ -196,6 +214,8 @@ class Bot:
             self.history[sym].append(row)
         if any(not self.history[s] for s in SYMS):
             return []
+        if not self.depth_base:
+            self.depth_base = self.depth_now
         account = batch["account"]
         cash = int(account["cash_quote_units"]) / 10 ** self.quote_scale
         equity = int(account["equity_quote_units"]) / 10 ** self.quote_scale
@@ -208,6 +228,14 @@ class Bot:
         self.update_regime(k, vals)
         eng = self.up if self.regime_up else self.down
         orders = self.run_engine(eng, k, cash, equity, vals, qtys)
+        factor = self.gross_factor()
+        if factor != 1.0:
+            for order in orders:
+                if order["side"] == "buy":
+                    scaled = int(order["notional_quote_units"]) * factor
+                    room = max(0.0, equity * 0.25 - vals[order["symbol"]])
+                    capped = min(scaled, room * 10 ** self.quote_scale)
+                    order["notional_quote_units"] = str(int(capped))
         return orders[:MAX_ORDERS]
 
 
